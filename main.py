@@ -617,7 +617,57 @@ async def resolve_stream_endpoint(
     }
 
 
-from services import serials_service, playforu_scraper
+from services import serials_service, playforu_scraper, yupflix_service
+
+
+# ── Direct High-Speed Cloud Downloads Endpoint ──────────────────────────────────
+@app.get("/proxy/downloads/{media_type}/{tmdb_id}")
+@app.get("/downloads/{media_type}/{tmdb_id}")
+async def get_media_downloads(
+    media_type: str,
+    tmdb_id: str,
+    season: int = 1,
+    episode: int = 1,
+    pack: bool = False,
+    request: Request = None
+):
+    """
+    Direct high-speed downloads provider (Cloudflare R2 + Fast Mirrors).
+    Supports single episodes and full season packs.
+    """
+    imdb_id = None
+    title = None
+    year = None
+
+    if str(tmdb_id).startswith("tt"):
+        imdb_id = str(tmdb_id)
+    else:
+        try:
+            resolved_id = await resolve_media_id(tmdb_id, media_type)
+            path = f"movie/{resolved_id}" if media_type == "movie" else f"tv/{resolved_id}"
+            tmdb_resp = await get_tmdb_data(path, {"append_to_response": "external_ids"})
+            if hasattr(tmdb_resp, "body"):
+                t_data = json.loads(tmdb_resp.body.decode("utf-8"))
+                ext_ids = t_data.get("external_ids") or {}
+                imdb_id = ext_ids.get("imdb_id") or t_data.get("imdb_id")
+                title = t_data.get("title") or t_data.get("name")
+                rel_date = t_data.get("release_date") or t_data.get("first_air_date") or ""
+                year = rel_date[:4] if rel_date else None
+        except Exception as e:
+            logging.error(f"Failed to fetch TMDB details for downloads: {e}")
+
+    result = await yupflix_service.get_yupflix_downloads(
+        tmdb_id=str(tmdb_id),
+        media_type=media_type,
+        imdb_id=imdb_id,
+        title=title,
+        year=year,
+        season=season or 1,
+        episode=episode or 1,
+        pack=pack
+    )
+    return result
+    return result
 
 
 # ── PlayForU Latest Scraped Catalog Endpoint ─────────────────────────

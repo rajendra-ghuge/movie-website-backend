@@ -276,6 +276,7 @@ async def get_yupflix_downloads(
     if cached:
         return cached
 
+    is_tv = (media_type == "tv")
     limits = httpx.Limits(max_keepalive_connections=20, max_connections=40)
     async with httpx.AsyncClient(limits=limits, timeout=12.0) as client:
         cookies = await _ensure_session(client)
@@ -306,7 +307,6 @@ async def get_yupflix_downloads(
             }
 
         # 2. Pick best match, accounting for season in search items
-        is_tv = (media_type == "tv")
         target_item = items[0]
         seasons_in_items = []
         for it in items:

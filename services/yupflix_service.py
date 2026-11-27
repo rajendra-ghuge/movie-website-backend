@@ -136,6 +136,7 @@ async def _resolve_group_downloads(
     cookies: Dict[str, str],
     target_episode: Optional[int] = None,
     is_pack: bool = False,
+    is_tv: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Resolves download links for a specific quality group, supporting both individual episodes and full season packs."""
     group_k = group.get("k")
@@ -165,7 +166,7 @@ async def _resolve_group_downloads(
 
         # 2. Pick target item
         target_item = None
-        if is_pack:
+        if is_pack and is_tv:
             if group_has_pack:
                 for it in items:
                     if it.get("ep") is None:
@@ -176,7 +177,7 @@ async def _resolve_group_downloads(
             else:
                 # Group is individual episodes only, not a season pack
                 return None
-        elif target_episode is not None:
+        elif target_episode is not None and is_tv:
             for it in items:
                 if it.get("ep") == target_episode:
                     target_item = it
@@ -247,9 +248,9 @@ async def _resolve_group_downloads(
             "quality": group.get("quality") or "HD",
             "size": group.get("size") or dl_data.get("size") or "",
             "file": dl_data.get("file") or "",
-            "season": group.get("season"),
-            "episode": target_item.get("ep"),
-            "is_pack": group_has_pack or (target_item.get("ep") is None),
+            "season": group.get("season") if is_tv else None,
+            "episode": target_item.get("ep") if is_tv else None,
+            "is_pack": (group_has_pack or (target_item.get("ep") is None)) if is_tv else False,
             "options": resolved_options,
         }
     except Exception as e:
@@ -374,7 +375,8 @@ async def get_yupflix_downloads(
                 group=g,
                 cookies=cookies,
                 target_episode=episode if (is_tv and not pack) else None,
-                is_pack=pack,
+                is_pack=pack if is_tv else False,
+                is_tv=is_tv,
             )
             for g in candidate_groups[:6]
         ]
@@ -385,7 +387,7 @@ async def get_yupflix_downloads(
         if not valid_downloads:
             error_msg = (
                 f"Full Season Pack is not available for Season {season}. Please choose an individual episode to download."
-                if pack else
+                if (is_tv and pack) else
                 f"Could not resolve active direct download links for Season {season} Episode {episode}."
                 if is_tv else
                 "Could not resolve active direct download links at this moment."
@@ -394,9 +396,9 @@ async def get_yupflix_downloads(
                 "success": False,
                 "message": error_msg,
                 "season": season if is_tv else None,
-                "episode": "pack" if pack else (episode if is_tv else None),
-                "is_pack": pack,
-                "available_seasons": available_seasons,
+                "episode": ("pack" if pack else episode) if is_tv else None,
+                "is_pack": pack if is_tv else False,
+                "available_seasons": available_seasons if is_tv else [],
                 "downloads": [],
             }
 
@@ -406,9 +408,9 @@ async def get_yupflix_downloads(
             "year": t_data.get("year") or target_item.get("year"),
             "media_type": "tv" if is_tv else "movie",
             "season": season if is_tv else None,
-            "episode": "pack" if pack else (episode if is_tv else None),
-            "is_pack": pack or any(d.get("is_pack") for d in valid_downloads),
-            "available_seasons": available_seasons,
+            "episode": ("pack" if pack else episode) if is_tv else None,
+            "is_pack": (pack or any(d.get("is_pack") for d in valid_downloads)) if is_tv else False,
+            "available_seasons": available_seasons if is_tv else [],
             "downloads": valid_downloads,
         }
 

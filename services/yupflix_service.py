@@ -116,15 +116,20 @@ async def _resolve_go_link(client: httpx.AsyncClient, option_k: str, cookies: Di
     try:
         mode_param = "&m=d" if is_direct else ""
         url = f"{YUPFLIX_BASE_URL}/vapi/go?k={option_k}{mode_param}"
-        resp = await client.get(
-            url,
-            headers=REQUEST_HEADERS,
-            cookies=cookies,
-            follow_redirects=False,
-            timeout=8.0,
-        )
-        if resp.status_code in (301, 302, 303, 307, 308):
-            return resp.headers.get("location")
+        for attempt in range(3):
+            resp = await client.get(
+                url,
+                headers=REQUEST_HEADERS,
+                cookies=cookies,
+                follow_redirects=False,
+                timeout=8.0,
+            )
+            if resp.status_code in (301, 302, 303, 307, 308):
+                return resp.headers.get("location")
+            if resp.status_code == 429:
+                await asyncio.sleep(0.8 * (attempt + 1))
+                continue
+            break
     except Exception as e:
         logger.debug(f"Failed to resolve go link: {e}")
     return None
@@ -139,7 +144,9 @@ async def _resolve_group_downloads(
     is_tv: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Resolves download links for a specific quality group, supporting both individual episodes and full season packs."""
-    group_k = group.get("k")
+    zip_list = group.get("zip") or []
+    zip_entry = zip_list[0] if (is_pack and is_tv and isinstance(zip_list, list) and zip_list and zip_list[0].get("k")) else None
+    group_k = zip_entry["k"] if zip_entry else group.get("k")
     if not group_k:
         return None
 
@@ -160,7 +167,9 @@ async def _resolve_group_downloads(
 
         head_text = group.get("head") or ""
         group_has_pack = (
-            any(it.get("ep") is None for it in items) or 
+            bool(zip_entry) or
+            bool(g_data.get("zip")) or
+            (len(items) == 1 and items[0].get("ep") is None) or
             any(w in head_text.lower() for w in ["complete", "pack", "zip", "batch", "all episode"])
         )
 
@@ -183,6 +192,16 @@ async def _resolve_group_downloads(
                     target_item = it
                     break
             if not target_item:
+                # Combined/multi-part episode (e.g. E01-E02) where Yupflix sets ep=None between prev_ep and next_ep
+                for idx, it in enumerate(items):
+                    if it.get("ep") is not None:
+                        continue
+                    prev_ep = next((items[j].get("ep") for j in range(idx - 1, -1, -1) if isinstance(items[j].get("ep"), int)), 0)
+                    next_ep = next((items[j].get("ep") for j in range(idx + 1, len(items)) if isinstance(items[j].get("ep"), int)), None)
+                    if next_ep is not None and prev_ep < target_episode < next_ep:
+                        target_item = it
+                        break
+            if not target_item:
                 # If season only exists as a Complete Pack
                 if group_has_pack and len(items) == 1:
                     target_item = items[0]
@@ -198,59 +217,73 @@ async def _resolve_group_downloads(
         if not hosts:
             return None
 
-        # 3. Find hosts: vcloud (resumable R2/pixeldrain), gdirect (instant), vdrive (mirrors)
+        # 3. Find hosts: try vcloud first (resumable R2/pixeldrain), then gdirect, then any remaining hosts
         host_dict = {h.get("id"): h.get("k") for h in hosts if h.get("id") and h.get("k")}
+        candidate_host_keys = []
+        for preferred in ("vcloud", "gdirect"):
+            if preferred in host_dict:
+                candidate_host_keys.append(host_dict[preferred])
+        for hid, hk in host_dict.items():
+            if hid not in ("vcloud", "gdirect"):
+                candidate_host_keys.append(hk)
 
-        # Query vcloud first (it gives direct R2 + Pixeldrain), fallback to gdirect
-        primary_host_k = host_dict.get("vcloud") or host_dict.get("gdirect")
-        if not primary_host_k:
-            primary_host_k = list(host_dict.values())[0]
-
-        dl_resp = await client.get(
-            f"{YUPFLIX_BASE_URL}/vapi/dl?k={primary_host_k}",
-            headers=REQUEST_HEADERS,
-            cookies=cookies,
-            timeout=8.0,
-        )
-        if dl_resp.status_code != 200:
-            return None
-
-        dl_data = dl_resp.json()
-        raw_options = dl_data.get("options", [])
-        if not raw_options:
-            return None
-
-        # 4. Resolve direct and mirror links concurrently
+        dl_data = {}
         resolved_options = []
-        for opt in raw_options:
-            opt_id = opt.get("id")
-            opt_name = opt.get("name")
-            opt_kind = opt.get("kind")
-            opt_k = opt.get("k")
-            if not opt_k:
+        for host_k in candidate_host_keys:
+            dl_resp = None
+            for attempt in range(3):
+                dl_resp = await client.get(
+                    f"{YUPFLIX_BASE_URL}/vapi/dl?k={host_k}",
+                    headers=REQUEST_HEADERS,
+                    cookies=cookies,
+                    timeout=8.0,
+                )
+                if dl_resp.status_code != 429:
+                    break
+                await asyncio.sleep(0.7 * (attempt + 1))
+
+            if not dl_resp or dl_resp.status_code != 200:
                 continue
 
-            is_direct = (opt_kind == "direct")
-            final_url = await _resolve_go_link(client, opt_k, cookies, is_direct=is_direct)
-            if final_url:
-                resolved_options.append({
-                    "id": opt_id,
-                    "name": opt_name,
-                    "kind": opt_kind,
-                    "url": final_url,
-                })
+            dl_data = dl_resp.json()
+            raw_options = dl_data.get("options", [])
+            if not raw_options:
+                continue
+
+            # 4. Resolve direct and mirror links
+            resolved_options = []
+            for opt in raw_options:
+                opt_id = opt.get("id")
+                opt_name = opt.get("name")
+                opt_kind = opt.get("kind")
+                opt_k = opt.get("k")
+                if not opt_k:
+                    continue
+
+                is_direct = (opt_kind == "direct")
+                final_url = await _resolve_go_link(client, opt_k, cookies, is_direct=is_direct)
+                if final_url:
+                    resolved_options.append({
+                        "id": opt_id,
+                        "name": opt_name,
+                        "kind": opt_kind,
+                        "url": final_url,
+                    })
+
+            if resolved_options:
+                break
 
         if not resolved_options:
             return None
 
         return {
-            "head": group.get("head"),
+            "head": f"{group.get('head')} ({zip_entry.get('label')})" if zip_entry and zip_entry.get("label") else group.get("head"),
             "quality": group.get("quality") or "HD",
-            "size": group.get("size") or dl_data.get("size") or "",
+            "size": (dl_data.get("size") or zip_entry.get("label") or group.get("size") or "") if zip_entry else (group.get("size") or dl_data.get("size") or ""),
             "file": dl_data.get("file") or "",
             "season": group.get("season") if is_tv else None,
-            "episode": target_item.get("ep") if is_tv else None,
-            "is_pack": (group_has_pack or (target_item.get("ep") is None)) if is_tv else False,
+            "episode": (target_item.get("ep") if target_item.get("ep") is not None else target_episode) if is_tv else None,
+            "is_pack": (group_has_pack or (target_item.get("ep") is None and len(items) == 1)) if is_tv else False,
             "options": resolved_options,
         }
     except Exception as e:
@@ -282,23 +315,12 @@ async def get_yupflix_downloads(
     async with httpx.AsyncClient(limits=limits, timeout=12.0) as client:
         cookies = await _ensure_session(client)
 
-        # 1. Search candidate items
+        # 1. Search candidate items (exact IMDb ID match only; no title fallback)
         items = []
         if imdb_id:
             raw_items = await search_yupflix(imdb_id, client)
             # Only keep exact IMDb ID matches
             items = [it for it in raw_items if it.get("imdb") == imdb_id]
-
-        if not items and title:
-            # Clean title
-            clean_title = re.sub(r"[^\w\s]", " ", title).strip()
-            if is_tv:
-                items = await search_yupflix(clean_title, client)
-            else:
-                search_query = f"{clean_title} {year}" if year else clean_title
-                items = await search_yupflix(search_query, client)
-                if not items:
-                    items = await search_yupflix(clean_title, client)
 
         if not items:
             return {
@@ -368,18 +390,23 @@ async def get_yupflix_downloads(
             if season_groups:
                 candidate_groups = season_groups
 
-        # 5. Resolve download groups concurrently (limit to top 6 qualities/packs)
-        tasks = [
-            _resolve_group_downloads(
-                client=client,
-                group=g,
-                cookies=cookies,
-                target_episode=episode if (is_tv and not pack) else None,
-                is_pack=pack if is_tv else False,
-                is_tv=is_tv,
-            )
-            for g in candidate_groups[:6]
-        ]
+        # 5. Resolve download groups sequentially to avoid Cloudflare 429 rate-limits on /vapi/dl
+        sem = asyncio.Semaphore(1)
+
+        async def _bounded_resolve(g):
+            async with sem:
+                res = await _resolve_group_downloads(
+                    client=client,
+                    group=g,
+                    cookies=cookies,
+                    target_episode=episode if (is_tv and not pack) else None,
+                    is_pack=pack if is_tv else False,
+                    is_tv=is_tv,
+                )
+                await asyncio.sleep(0.15)
+                return res
+
+        tasks = [_bounded_resolve(g) for g in candidate_groups[:6]]
         results = await asyncio.gather(*tasks, return_exceptions=True)
 
         valid_downloads = [r for r in results if isinstance(r, dict) and r.get("options")]
